@@ -170,8 +170,8 @@ fn list_compacts_tabular_gh_output() {
     let res = ListTransformer.transform(raw.as_bytes(), &ctx);
     let out = String::from_utf8(res.output).unwrap();
     assert!(res.compacted);
-    assert!(out.contains("42 | feat: add tkr init | OPEN"));
-    assert!(out.contains("43 | fix: bug | MERGED"));
+    assert!(out.contains("42\tfeat: add tkr init\tOPEN"));
+    assert!(out.contains("43\tfix: bug\tMERGED"));
 }
 
 #[test]
@@ -240,10 +240,10 @@ CodeRabbit\tskipping\t0\thttps://app.coderabbit.ai/pr/1\t\n";
     let mixed_res = ListTransformer.transform(mixed.as_bytes(), &ctx);
     let mixed_out = String::from_utf8(mixed_res.output).unwrap();
     assert!(mixed_out.contains(
-        "Unit tests (ubuntu) | fail | 1m12s | https://github.com/org/repo/actions/runs/2/job/20"
+        "Unit tests (ubuntu)\tfail\t1m12s\thttps://github.com/org/repo/actions/runs/2/job/20"
     ));
     assert!(mixed_out.contains(
-        "Acceptance tests (py) | pending | 0 | https://github.com/org/repo/actions/runs/2/job/21"
+        "Acceptance tests (py)\tpending\t0\thttps://github.com/org/repo/actions/runs/2/job/21"
     ));
     assert!(!mixed_out.contains("job/10"));
     assert!(mixed_out.ends_with("Checks: 1 passed, 1 skipped, 2 attention\n"));
@@ -265,8 +265,8 @@ worker-0                      0/1     CrashLoopBackOff   4 (12m ago)     1h\n";
     let out = String::from_utf8(res.output).unwrap();
     assert!(res.compacted);
     assert!(out.len() < raw.len());
-    assert!(out.contains("NAME | READY | STATUS | RESTARTS | AGE\n"));
-    assert!(out.contains("worker-0 | 0/1 | CrashLoopBackOff | 4 (12m ago) | 1h\n"));
+    assert!(out.contains("NAME\tREADY\tSTATUS\tRESTARTS\tAGE\n"));
+    assert!(out.contains("worker-0\t0/1\tCrashLoopBackOff\t4 (12m ago)\t1h\n"));
 }
 
 #[test]
@@ -324,6 +324,52 @@ v1.140.0\tv1.140.0\tabout 1 day ago\n";
     let res = ListTransformer.transform(raw.as_bytes(), &ctx);
     let out = String::from_utf8(res.output).unwrap();
     assert!(res.compacted);
-    assert!(out.contains("gitlab-org/cli!4785 | chore(deps): update | (main) <- (renovate/jwt)\n"));
-    assert!(out.contains("v1.140.0 | 1 day ago\n"));
+    assert!(out.contains("gitlab-org/cli!4785\tchore(deps): update\t(main) <- (renovate/jwt)\n"));
+    assert!(out.contains("v1.140.0\t1 day ago\n"));
+}
+
+#[test]
+fn diff_omits_modern_lockfiles_and_generated_code() {
+    use tokrim::transformer::diff::DiffTransformer;
+
+    let raw = "\
+diff --git a/uv.lock b/uv.lock
+index 111..222 100644
+--- a/uv.lock
++++ b/uv.lock
+@@ -1,2 +1,2 @@
+-version = 1
++version = 2
+diff --git a/proto/api_pb2.py b/proto/api_pb2.py
+index 333..444 100644
+--- a/proto/api_pb2.py
++++ b/proto/api_pb2.py
+@@ -1,2 +1,2 @@
+-a = 1
++a = 2
+";
+    let ctx = TransformContext {
+        tool: "gh",
+        args: &s(&["pr", "diff", "99"]),
+    };
+    let res = DiffTransformer.transform(raw.as_bytes(), &ctx);
+    let out = String::from_utf8(res.output).unwrap();
+    assert!(out.contains("[tkr: omitted lockfile diff uv.lock"));
+    assert!(out.contains("[tkr: omitted generated diff proto/api_pb2.py"));
+}
+
+#[test]
+fn logs_strips_offset_timestamps_and_debug_lines() {
+    let raw = "2026-12-17T10:15:41.123+00:00 ##[debug]internal runner trace\n\
+               2026-12-17T10:15:41.456+08:00 \x1b(Berror: real failure\n";
+    let ctx = TransformContext {
+        tool: "gh",
+        args: &s(&["run", "view", "1", "--log"]),
+    };
+    let res = LogsTransformer.transform(raw.as_bytes(), &ctx);
+    let out = String::from_utf8(res.output).unwrap();
+    assert!(!out.contains("internal runner trace"));
+    assert!(!out.contains("2026-12-17T10:15"));
+    assert!(!out.contains("\x1b(B"));
+    assert_eq!(out, "error: real failure\n");
 }

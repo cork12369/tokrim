@@ -315,6 +315,7 @@ fn spill_respects_cap_utf8_on_overflow_false() {
         ttl_secs: 3600,
         pointer_on_stdout: false,
         cap_utf8_on_overflow: false,
+        error_focused_cap: false,
     };
     let raw = vec![b'x'; 500];
     let compacted = br#"{"ok":true,"items":[1,2,3]}"#.repeat(10);
@@ -324,4 +325,29 @@ fn spill_respects_cap_utf8_on_overflow_false() {
     assert!(outcome.pointer.is_some());
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn spill_prose_mode_uses_full_budget_even_when_text_mentions_error() {
+    let tmp = std::env::temp_dir().join(format!("tokrim-prose-cap-{}", fastrand::u64(..)));
+    let cfg = SpillConfig {
+        dir: tmp.clone(),
+        min_raw_bytes: 4096,
+        min_saved_bytes: 1024,
+        max_output_bytes: 2000,
+        ttl_secs: 3600,
+        error_focused_cap: false,
+        ..Default::default()
+    };
+    let mut doc = "Rust documentation paragraph about ownership and lifetimes.\n".repeat(40);
+    doc.push_str("Example compiler message: error: cannot borrow as mutable.\n");
+    doc.push_str(&"More documentation about iterators and traits.\n".repeat(40));
+
+    let outcome = maybe_spill(doc.as_bytes(), doc.as_bytes(), "curl", &cfg).unwrap();
+    let out_str = String::from_utf8(outcome.output).unwrap();
+    assert!(!out_str.contains("skipped to error context"));
+    assert!(out_str.contains("output capped"));
+    assert!(out_str.len() >= 1900, "should use ~full 2KB budget, got {}", out_str.len());
+
+    let _ = fs::remove_dir_all(&tmp);
 }

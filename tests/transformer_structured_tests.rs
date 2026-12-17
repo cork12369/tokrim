@@ -408,3 +408,86 @@ fn html_strips_rustdoc_section_anchor_glyphs() {
     assert!(!out.contains("[§]"));
     assert!(out.contains("[docs.rs](https://docs.rs)"));
 }
+
+#[test]
+fn html_strips_fragment_urls_dedupes_self_links_and_fixes_code_links() {
+    let html = r##"<html><body><main>
+      <h1><a href="#manifest">The Manifest Format</a></h1>
+      <p>Use <code><a href="memmem/index.html">memmem</a></code> and see <a href="https://example.com">https://example.com</a>.</p>
+    </main></body></html>"##;
+    let ctx = TransformContext {
+        tool: "curl",
+        args: &s(&["-sL", "https://docs.rs"]),
+    };
+    let res = HtmlTransformer.transform(html.as_bytes(), &ctx);
+    let out = String::from_utf8(res.output).unwrap();
+    assert!(out.contains("# The Manifest Format"));
+    assert!(!out.contains("(#manifest)"));
+    assert!(out.contains("[`memmem`](memmem/index.html)"));
+    assert!(!out.contains("``[memmem]"));
+    assert!(out.contains("see https://example.com."));
+    assert!(!out.contains("[https://example.com](https://example.com)"));
+}
+
+#[test]
+fn json_top_level_array_truncation_emits_explicit_sentinel() {
+    use serde_json::{Value, json};
+    use tokrim::transformer::json::cap_json_value;
+
+    let mut val = Value::Array(
+        (0..40)
+            .map(|i| json!({"number": i, "title": format!("Issue title number {} with padding text", i)}))
+            .collect(),
+    );
+    let out = cap_json_value(&mut val, 512).unwrap();
+    assert!(out.len() <= 512);
+    let parsed: Value = serde_json::from_slice(&out).unwrap();
+    let arr = parsed.as_array().unwrap();
+    let sentinel = arr.last().unwrap();
+    assert_eq!(sentinel["_tkr_truncated"], json!(true));
+    assert_eq!(sentinel["total"], json!(40));
+    assert_eq!(sentinel["shown"].as_u64().unwrap() as usize, arr.len() - 1);
+}
+
+#[test]
+fn json_github_strips_zero_reactions_and_redundant_api_url() {
+    use serde_json::{Value, json};
+
+    let raw = serde_json::to_vec(&json!({
+        "number": 8925,
+        "title": "feat: better runtime",
+        "url": "https://api.github.com/repos/tokio-rs/tokio/issues/8925",
+        "html_url": "https://github.com/tokio-rs/tokio/issues/8925",
+        "locked": false,
+        "author_association": "NONE",
+        "user": {
+            "login": "dev",
+            "url": "https://api.github.com/users/dev",
+            "html_url": "https://github.com/dev",
+            "site_admin": false
+        },
+        "reactions": {
+            "url": "https://api.github.com/repos/tokio-rs/tokio/issues/8925/reactions",
+            "total_count": 0, "+1": 0, "-1": 0, "laugh": 0, "heart": 0
+        },
+        "sub_issues_summary": {"total": 0, "completed": 0, "percent_completed": 0}
+    }))
+    .unwrap();
+    let ctx = TransformContext {
+        tool: "gh",
+        args: &s(&["api", "repos/tokio-rs/tokio/issues/8925"]),
+    };
+    let res = JsonTransformer {
+        profile: JsonProfile::GitHub,
+    }
+    .transform(&raw, &ctx);
+    let parsed: Value = serde_json::from_slice(&res.output).unwrap();
+    assert!(parsed.get("url").is_none());
+    assert!(parsed.get("reactions").is_none());
+    assert!(parsed.get("locked").is_none());
+    assert!(parsed.get("author_association").is_none());
+    assert!(parsed.get("sub_issues_summary").is_none());
+    assert!(parsed["user"].get("url").is_none());
+    assert!(parsed["user"].get("site_admin").is_none());
+    assert_eq!(parsed["html_url"], "https://github.com/tokio-rs/tokio/issues/8925");
+}

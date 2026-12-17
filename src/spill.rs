@@ -3,7 +3,8 @@
 //! - **Tier-1**: When `raw >= 4 KB` and compaction saved `>= 1 KB`, `tkr` saves `raw`
 //!   to a private `0600` `.raw` file so the agent can inspect trimmed details with `grep`/`head`.
 //! - **Tier-2**: When `compacted > max_output_bytes` (32 KB default), `tkr` also caps
-//!   the returned output around any middle-of-log error lines and prints the `.raw` path.
+//!   the returned output around any middle-of-log error lines (for logs/describe) or head+tail
+//!   (for prose/HTML) and prints the `.raw` path.
 //!
 //! Expired `.raw` files (older than 24 hours) are pruned automatically on write.
 
@@ -29,9 +30,12 @@ pub struct SpillConfig {
     pub ttl_secs: u64,
     /// When false (e.g. JSON pipelines), `output` stays pure and the pointer is returned in `pointer`.
     pub pointer_on_stdout: bool,
-    /// When true, oversized outputs (> `max_output_bytes`) are sliced around errors.
+    /// When true, oversized outputs (> `max_output_bytes`) are sliced cleanly on UTF-8 boundaries.
     /// Set to false for JSON pipelines so `stdout` stays valid JSON.
     pub cap_utf8_on_overflow: bool,
+    /// When true, Tier-2 overflow capping searches for CI/compiler error lines in the middle.
+    /// Set to false for HTML/Markdown prose so words like "error:" in articles don't over-slice.
+    pub error_focused_cap: bool,
 }
 
 /// Resolves the output byte budget from `TOKRIM_MAX_BYTES` (default `32_768`).
@@ -52,6 +56,7 @@ impl Default for SpillConfig {
             ttl_secs: 86_400,
             pointer_on_stdout: true,
             cap_utf8_on_overflow: true,
+            error_focused_cap: true,
         }
     }
 }
@@ -140,7 +145,7 @@ pub fn maybe_spill(
     file.write_all(raw)?;
 
     let mut out = if tier2 && cfg.cap_utf8_on_overflow {
-        error_focused_cap_utf8(compacted, cfg.max_output_bytes)
+        cap_utf8_output(compacted, cfg.max_output_bytes, cfg.error_focused_cap)
     } else {
         compacted.to_vec()
     };
@@ -207,46 +212,52 @@ fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Caps oversized outputs at `max_bytes` while prioritizing failure/error lines
-/// in the middle of logs so middle-of-run CI failures aren't silently sliced out.
-fn error_focused_cap_utf8(bytes: &[u8], max_bytes: usize) -> Vec<u8> {
+/// Caps oversized outputs at `max_bytes`. When `error_focused` is true, prioritizes
+/// failure/error lines in the middle of logs and redistributes any unused error budget
+/// back to head/tail so the output budget isn't wasted.
+fn cap_utf8_output(bytes: &[u8], max_bytes: usize, error_focused: bool) -> Vec<u8> {
     if bytes.len() <= max_bytes {
         return bytes.to_vec();
     }
     let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<&str> = text.lines().collect();
 
-    if let Some(err_idx) = lines.iter().position(|l| is_error_line(l)) {
-        let head_budget = max_bytes / 4;
-        let err_budget = max_bytes / 2;
-        let tail_budget = max_bytes.saturating_sub(head_budget + err_budget);
-
-        let head_end = floor_char_boundary(&text, head_budget);
-        let tail_start = ceil_char_boundary(&text, text.len().saturating_sub(tail_budget));
-
-        let ctx_start = err_idx.saturating_sub(5);
-        let ctx_end = (err_idx + 12).min(lines.len());
-        let mut err_slice = String::new();
-        for l in &lines[ctx_start..ctx_end] {
-            if err_slice.len() + l.len() + 1 > err_budget {
-                break;
+    if error_focused {
+        let lines: Vec<&str> = text.lines().collect();
+        if let Some(err_idx) = lines.iter().position(|l| is_error_line(l)) {
+            let err_budget = max_bytes / 2;
+            let ctx_start = err_idx.saturating_sub(5);
+            let ctx_end = (err_idx + 12).min(lines.len());
+            let mut err_slice = String::new();
+            for l in &lines[ctx_start..ctx_end] {
+                if err_slice.len() + l.len() + 1 > err_budget {
+                    break;
+                }
+                err_slice.push_str(l);
+                err_slice.push('\n');
             }
-            err_slice.push_str(l);
-            err_slice.push('\n');
-        }
 
-        // Only insert the middle error window if it isn't already covered by head or tail.
-        if !err_slice.is_empty()
-            && !text[..head_end].contains(lines[err_idx])
-            && !text[tail_start..].contains(lines[err_idx])
-        {
-            let mut out = Vec::with_capacity(max_bytes + 128);
-            out.extend_from_slice(&text.as_bytes()[..head_end]);
-            out.extend_from_slice(b"\n... [tkr: skipped to error context] ...\n");
-            out.extend_from_slice(err_slice.as_bytes());
-            out.extend_from_slice(b"... [tkr: skipped to tail; inspect full raw file below] ...\n");
-            out.extend_from_slice(&text.as_bytes()[tail_start..]);
-            return out;
+            // Redistribute unused error budget evenly to head and tail.
+            let remaining = max_bytes.saturating_sub(err_slice.len());
+            let head_budget = remaining / 2;
+            let tail_budget = remaining.saturating_sub(head_budget);
+
+            let head_end = floor_char_boundary(&text, head_budget);
+            let tail_start = ceil_char_boundary(&text, text.len().saturating_sub(tail_budget));
+
+            if !err_slice.is_empty()
+                && !text[..head_end].contains(lines[err_idx])
+                && !text[tail_start..].contains(lines[err_idx])
+            {
+                let mut out = Vec::with_capacity(max_bytes + 128);
+                out.extend_from_slice(&text.as_bytes()[..head_end]);
+                out.extend_from_slice(b"\n... [tkr: skipped to error context] ...\n");
+                out.extend_from_slice(err_slice.as_bytes());
+                out.extend_from_slice(
+                    b"... [tkr: skipped to tail; inspect full raw file below] ...\n",
+                );
+                out.extend_from_slice(&text.as_bytes()[tail_start..]);
+                return out;
+            }
         }
     }
 
@@ -261,14 +272,26 @@ fn error_focused_cap_utf8(bytes: &[u8], max_bytes: usize) -> Vec<u8> {
     out
 }
 
-/// Matches common compiler, test-runner, and CI failure markers.
+/// Zero-allocation ASCII case-insensitive substring check.
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 || haystack.len() < n {
+        return false;
+    }
+    haystack
+        .windows(n)
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Matches common compiler, test-runner, and CI failure markers without allocating.
 fn is_error_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.contains("error[")
-        || lower.contains("error:")
-        || lower.contains("##[error]")
-        || lower.contains("panicked at")
-        || lower.contains("traceback (most recent")
+    let b = line.as_bytes();
+    contains_ascii_ci(b, b"error[")
+        || contains_ascii_ci(b, b"error:")
+        || contains_ascii_ci(b, b"##[error]")
+        || contains_ascii_ci(b, b"panicked at")
+        || contains_ascii_ci(b, b"traceback (most recent")
         || line.contains("FAIL ")
         || line.contains("FAILED")
 }

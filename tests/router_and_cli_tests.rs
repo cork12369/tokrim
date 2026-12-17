@@ -114,6 +114,22 @@ fn router_selects_expected_pipelines() {
         ),
         Pipeline::Json(JsonProfile::Generic)
     );
+    assert_eq!(
+        select_pipeline(
+            TargetTool::Curl,
+            &s(&["-sL", "https://api.github.com/repos/BurntSushi/ripgrep"]),
+            b"{\"id\":1}"
+        ),
+        Pipeline::Json(JsonProfile::GitHub)
+    );
+    assert_eq!(
+        select_pipeline(
+            TargetTool::Curl,
+            &s(&["-sL", "https://gitlab.com/api/v4/projects/1"]),
+            b"{\"id\":1}"
+        ),
+        Pipeline::Json(JsonProfile::GitLab)
+    );
     // Non-UTF8 binary payload must always pass through untouched
     assert_eq!(
         select_pipeline(

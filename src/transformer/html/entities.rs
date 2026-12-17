@@ -1,37 +1,49 @@
 //! HTML entity decoding, tag attribute extraction, and SPA metadata helpers.
 
 use std::borrow::Cow;
+use memchr::memchr;
 
 use super::extract_tag_inner;
 
-/// Extracts an attribute value (`attr="val"`, `attr='val'`, or unquoted) from a raw tag.
-pub(super) fn extract_attr(tag_raw: &str, attr: &str) -> Option<String> {
-    let lower = tag_raw.to_ascii_lowercase();
-    let pat = format!("{}=", attr);
-    let mut from = 0;
-    let idx = loop {
-        let rel = lower[from..].find(&pat)?;
-        let candidate = from + rel;
-        let prev_ok = candidate == 0 || lower.as_bytes()[candidate - 1].is_ascii_whitespace();
-        if prev_ok {
-            break candidate;
-        }
-        from = candidate + pat.len();
-    };
-    let rest = tag_raw[idx + pat.len()..].trim_start();
-    let quote = rest.chars().next()?;
-    if quote == '"' || quote == '\'' {
-        let inner = &rest[1..];
-        let end = inner.find(quote)?;
-        Some(inner[..end].to_string())
-    } else {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        Some(rest[..end].to_string())
+/// Case-insensitively extracts an attribute value (`attr="val"`, `attr='val'`, or unquoted)
+/// from a raw tag without allocating temporary lowercased strings.
+pub(super) fn extract_attr<'a>(tag_raw: &'a str, attr: &str) -> Option<&'a str> {
+    let bytes = tag_raw.as_bytes();
+    let attr_b = attr.as_bytes();
+    let n = attr_b.len();
+    if bytes.len() <= n {
+        return None;
     }
+
+    let mut pos = 0;
+    while pos + n < bytes.len() {
+        let Some(eq_rel) = memchr(b'=', &bytes[pos..]) else {
+            return None;
+        };
+        let eq = pos + eq_rel;
+        if eq >= n {
+            let start = eq - n;
+            let prev_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
+            if prev_ok && bytes[start..eq].eq_ignore_ascii_case(attr_b) {
+                let rest = tag_raw[eq + 1..].trim_start();
+                let first = *rest.as_bytes().first()?;
+                if first == b'"' || first == b'\'' {
+                    let inner = &rest[1..];
+                    let end = memchr(first, inner.as_bytes())?;
+                    return Some(&inner[..end]);
+                } else {
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    return Some(&rest[..end]);
+                }
+            }
+        }
+        pos = eq + 1;
+    }
+    None
 }
 
 /// Extracts `language-xxx` or `lang-xxx` from `<code class="...">`.
-pub(super) fn extract_code_language(tag_raw: &str) -> Option<String> {
+pub(super) fn extract_code_language(tag_raw: &str) -> Option<&str> {
     let class_attr = extract_attr(tag_raw, "class")?;
     for token in class_attr.split_whitespace() {
         if let Some(lang) = token
@@ -42,7 +54,7 @@ pub(super) fn extract_code_language(tag_raw: &str) -> Option<String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
         {
-            return Some(lang.to_string());
+            return Some(lang);
         }
     }
     None
@@ -50,36 +62,49 @@ pub(super) fn extract_code_language(tag_raw: &str) -> Option<String> {
 
 /// Extracts `<title>` and `<meta name="description">` / `og:description` for JS-rendered SPAs.
 pub(super) fn extract_spa_metadata(html: &str) -> String {
-    let lower = html.to_ascii_lowercase();
     let mut parts = Vec::new();
 
-    if let Some(title) = extract_tag_inner(html, &lower, "title") {
+    if let Some(title) = extract_tag_inner(html, "title") {
         let clean = decode_entities(title.trim());
         if !clean.trim().is_empty() {
             parts.push(format!("# {}", clean.trim()));
         }
     }
 
+    let bytes = html.as_bytes();
     let mut pos = 0;
-    while let Some(rel) = lower[pos..].find("<meta") {
-        let start = pos + rel;
-        let Some(gt_rel) = lower[start..].find('>') else {
+    while pos < bytes.len() {
+        let Some(lt_rel) = memchr(b'<', &bytes[pos..]) else {
             break;
         };
-        let tag_raw = &html[start + 1..start + gt_rel];
-        let name = extract_attr(tag_raw, "name")
-            .or_else(|| extract_attr(tag_raw, "property"))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if matches!(name.as_str(), "description" | "og:description")
-            && let Some(content) = extract_attr(tag_raw, "content")
+        let start = pos + lt_rel;
+        if start + 5 <= bytes.len()
+            && bytes[start + 1..start + 5].eq_ignore_ascii_case(b"meta")
+            && matches!(
+                bytes.get(start + 5).copied(),
+                Some(b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')
+            )
         {
-            let clean = decode_entities(content.trim());
-            if !clean.trim().is_empty() {
-                parts.push(clean.trim().to_string());
+            let Some(gt_rel) = memchr(b'>', &bytes[start..]) else {
+                break;
+            };
+            let tag_raw = &html[start + 1..start + gt_rel];
+            let name = extract_attr(tag_raw, "name")
+                .or_else(|| extract_attr(tag_raw, "property"))
+                .unwrap_or("");
+            if (name.eq_ignore_ascii_case("description")
+                || name.eq_ignore_ascii_case("og:description"))
+                && let Some(content) = extract_attr(tag_raw, "content")
+            {
+                let clean = decode_entities(content.trim());
+                if !clean.trim().is_empty() {
+                    parts.push(clean.trim().to_string());
+                }
             }
+            pos = start + gt_rel + 1;
+        } else {
+            pos = start + 1;
         }
-        pos = start + gt_rel + 1;
     }
 
     if parts.is_empty() {
@@ -91,17 +116,18 @@ pub(super) fn extract_spa_metadata(html: &str) -> String {
 
 /// Decodes common named and numeric HTML entities without allocating when `&` is absent.
 pub(super) fn decode_entities(s: &str) -> Cow<'_, str> {
-    if !s.contains('&') {
+    let bytes = s.as_bytes();
+    let Some(first_amp) = memchr(b'&', bytes) else {
         return Cow::Borrowed(s);
-    }
+    };
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
+    out.push_str(&s[..first_amp]);
+    let mut rest = &s[first_amp..];
+    while let Some(amp) = memchr(b'&', rest.as_bytes()) {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';')
-            && semi <= 10
-        {
+        let search_lim = after.len().min(11);
+        if let Some(semi) = memchr(b';', &after.as_bytes()[..search_lim]) {
             let tok = &after[..semi];
             if let Some(ch) = decode_entity_token(tok) {
                 out.push_str(ch);

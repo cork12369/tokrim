@@ -1,13 +1,15 @@
-//! Compacts `gh pr diff` output by replacing lockfile hunks with one-line summaries.
+//! Compacts `gh pr diff` output by replacing lockfile and generated hunks with one-line summaries.
 //!
-//! Source code diffs pass through unchanged. Each `diff --git` section is buffered
-//! until the next `diff --git` header so we can count its lines and decide whether to
-//! keep the hunk or replace it.
+//! Source code diffs pass through unchanged using zero-copy chunk slicing.
+
+use std::fmt::Write as _;
+
+use memchr::memchr_iter;
 
 use crate::transformer::{TransformContext, TransformResult, Transformer};
 
-/// Compacts `gh pr diff` output by omitting lockfile hunks while keeping
-/// all source-code diffs intact.
+/// Compacts `gh pr diff` output by omitting lockfile and generated-file hunks
+/// while keeping all source-code diffs intact.
 pub struct DiffTransformer;
 
 impl Transformer for DiffTransformer {
@@ -19,19 +21,24 @@ impl Transformer for DiffTransformer {
             };
         };
 
-        let mut out = String::with_capacity(text.len());
-        let mut current_chunk = String::new();
-        let mut current_file: Option<String> = None;
+        let mut out = String::with_capacity(text.len() / 2 + 256);
+        let mut chunk_start = 0usize;
+        let mut current_file: Option<&str> = None;
+        let mut offset = 0usize;
 
         for line in text.split_inclusive('\n') {
             if let Some(rest) = line.strip_prefix("diff --git ") {
-                flush_chunk(&mut out, &current_chunk, current_file.as_deref());
-                current_chunk.clear();
+                if offset > chunk_start {
+                    flush_chunk(&mut out, &text[chunk_start..offset], current_file);
+                }
+                chunk_start = offset;
                 current_file = extract_diff_path(rest);
             }
-            current_chunk.push_str(line);
+            offset += line.len();
         }
-        flush_chunk(&mut out, &current_chunk, current_file.as_deref());
+        if offset > chunk_start {
+            flush_chunk(&mut out, &text[chunk_start..offset], current_file);
+        }
 
         let compacted = out.len() != input.len() || out.as_bytes() != input;
         TransformResult {
@@ -48,30 +55,39 @@ fn flush_chunk(out: &mut String, chunk: &str, path: Option<&str>) {
     }
     if let Some(p) = path {
         if is_lockfile_path(p) {
-            let line_count = chunk.lines().count();
-            out.push_str(&format!(
-                "[tkr: omitted lockfile diff {} ({} lines)]\n",
-                p, line_count
-            ));
+            let line_count = count_lines(chunk);
+            let _ = writeln!(out, "[tkr: omitted lockfile diff {} ({} lines)]", p, line_count);
             return;
         }
         if is_generated_noise_path(p) {
-            let line_count = chunk.lines().count();
-            out.push_str(&format!(
-                "[tkr: omitted generated diff {} ({} lines)]\n",
+            let line_count = count_lines(chunk);
+            let _ = writeln!(
+                out,
+                "[tkr: omitted generated diff {} ({} lines)]",
                 p, line_count
-            ));
+            );
             return;
         }
     }
     out.push_str(chunk);
 }
 
-/// Parses the destination file path from the remainder of a `diff --git` header line.
-fn extract_diff_path(rest: &str) -> Option<String> {
-    // Format: `a/path/to/file b/path/to/file`
+#[inline]
+fn count_lines(s: &str) -> usize {
+    let b = s.as_bytes();
+    let nl = memchr_iter(b'\n', b).count();
+    if b.is_empty() || b[b.len() - 1] == b'\n' {
+        nl
+    } else {
+        nl + 1
+    }
+}
+
+/// Parses the destination file path from the remainder of a `diff --git` header line without allocating.
+#[inline]
+fn extract_diff_path(rest: &str) -> Option<&str> {
     let b_part = rest.split_whitespace().nth(1)?;
-    Some(b_part.strip_prefix("b/").unwrap_or(b_part).to_string())
+    Some(b_part.strip_prefix("b/").unwrap_or(b_part))
 }
 
 /// Returns true when the filename matches a known dependency lockfile.
@@ -84,19 +100,34 @@ fn is_lockfile_path(path: &str) -> bool {
             | "yarn.lock"
             | "pnpm-lock.yaml"
             | "poetry.lock"
+            | "uv.lock"
             | "composer.lock"
             | "Gemfile.lock"
             | "go.sum"
             | "bun.lockb"
+            | "bun.lock"
+            | "flake.lock"
+            | "deno.lock"
+            | "Podfile.lock"
+            | "Package.resolved"
+            | "gradle.lockfile"
+            | "mix.lock"
+            | "packages.lock.json"
     )
 }
 
-/// Returns true when the path is a minified bundle, source map, snapshot, or generated protobuf.
+/// Returns true when the path is a minified bundle, source map, snapshot, or generated code artifact.
 fn is_generated_noise_path(path: &str) -> bool {
     path.ends_with(".min.js")
         || path.ends_with(".min.css")
         || path.ends_with(".js.map")
         || path.ends_with(".css.map")
+        || path.ends_with(".d.ts.map")
         || path.ends_with(".snap")
         || path.ends_with(".pb.go")
+        || path.ends_with(".pb.rs")
+        || path.ends_with("_pb2.py")
+        || path.ends_with(".generated.ts")
+        || path.ends_with(".g.dart")
+        || path.ends_with(".freezed.dart")
 }

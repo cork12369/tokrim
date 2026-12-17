@@ -280,15 +280,29 @@ pub fn select_pipeline(tool: TargetTool, args: &[String], payload: &[u8]) -> Pip
             let body = strip_http_headers_if_present(payload);
             let trimmed = trim_ascii_start(body);
             if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
-                return Pipeline::Json(JsonProfile::Generic);
+                Pipeline::Json(detect_http_json_profile(args))
+            } else if looks_like_html(trimmed) {
+                Pipeline::Html
+            } else {
+                Pipeline::Passthrough
             }
-            if looks_like_html(trimmed) {
-                return Pipeline::Html;
-            }
-            Pipeline::Passthrough
         }
         TargetTool::Unknown => Pipeline::Passthrough,
     }
+}
+
+/// Detects GitHub or GitLab REST API URLs passed to `curl`/`wget` so JSON responses
+/// automatically get the richer `GitHub` or `GitLab` compaction profile instead of `Generic`.
+fn detect_http_json_profile(args: &[String]) -> JsonProfile {
+    for arg in args {
+        if arg.contains("api.github.com/") || arg.ends_with("api.github.com") {
+            return JsonProfile::GitHub;
+        }
+        if arg.contains("gitlab.com/api/") || arg.contains("/api/v4/") {
+            return JsonProfile::GitLab;
+        }
+    }
+    JsonProfile::Generic
 }
 
 /// Selects a pipeline for `tkr pipe` from explicit flags (`--json`, `--html`, `--md`,

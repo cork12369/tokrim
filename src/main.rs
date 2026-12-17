@@ -192,6 +192,9 @@ fn apply_pipeline(pipeline: Pipeline, tool: &str, args: &[String], raw: Vec<u8>)
     if matches!(pipeline, Pipeline::Json(_)) {
         cfg.pointer_on_stdout = false;
         cfg.cap_utf8_on_overflow = false;
+    } else if matches!(pipeline, Pipeline::Html | Pipeline::Markdown) {
+        // Don't let words like "error:" inside docs/articles trigger CI-log error slicing.
+        cfg.error_focused_cap = false;
     }
     let out_bytes = match spill::maybe_spill(&raw, &transformed.output, tool, &cfg) {
         Ok(outcome) => {
